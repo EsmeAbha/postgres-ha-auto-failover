@@ -1,0 +1,13 @@
+# Scrape config for the local test cluster (`pgfo up`). Run with:
+#   prometheus --config.file=deploy/prometheus.yml --storage.tsdb.path=$HOME/pgfo-run/prom
+global:
+  scrape_interval: 5s
+rule_files:
+  - alerts.yml
+scrape_configs:
+  - job_name: pgfo-agent
+    static_configs:
+      - targets: ["127.0.0.1:16041", "127.0.0.1:16042", "127.0.0.1:16043"]
+  - job_name: pgfo-router
+    static_configs:
+      - targets: ["127.0.0.1:16006"]

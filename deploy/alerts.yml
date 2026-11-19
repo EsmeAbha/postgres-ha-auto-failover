@@ -1,0 +1,38 @@
+groups:
+  - name: pgfo
+    rules:
+      - alert: PgfoNoPrimary
+        expr: (sum(pgfo_is_primary * on(node) pgfo_is_leader) < 1) or absent(pgfo_is_leader)
+        for: 30s
+        labels: {severity: page}
+        annotations:
+          summary: "No node is a leader with a writable primary (writes are down)"
+          runbook: docs/runbook.md#alert-pgfonoprimary-no-node-reports-a-writable-primary-for-30-s
+      - alert: PgfoTwoPrimaries
+        expr: sum(pgfo_is_primary) > 1
+        for: 0s
+        labels: {severity: page}
+        annotations:
+          summary: "More than one node reports a writable primary"
+      - alert: PgfoReplicationLagHigh
+        expr: max by (standby) (pgfo_replication_lag_bytes) > 64 * 1024 * 1024
+        for: 2m
+        labels: {severity: ticket}
+        annotations:
+          summary: "Standby {{ $labels.standby }} is more than 64 MiB behind"
+      - alert: PgfoLeaseLow
+        expr: pgfo_is_leader == 1 and pgfo_lease_remaining_seconds < 2
+        for: 10s
+        labels: {severity: ticket}
+        annotations:
+          summary: "Leader {{ $labels.node }} is close to fencing itself (etcd slow or unreachable)"
+      - alert: PgfoFenced
+        expr: increase(pgfo_fences_total[5m]) > 0
+        labels: {severity: ticket}
+        annotations:
+          summary: "Agent {{ $labels.node }} fenced its Postgres"
+      - alert: PgfoFailoverBudget
+        expr: increase(pgfo_failovers_total[1d]) > 3
+        labels: {severity: ticket}
+        annotations:
+          summary: "More than 3 promotions in a day: something keeps failing"

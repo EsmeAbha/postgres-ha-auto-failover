@@ -1,0 +1,57 @@
+# Not yet run on GitHub: this repository has no remote. Every step below was
+# run locally in WSL Ubuntu 24.04, except the apt-get install (no root there;
+# locally the same PostgreSQL 16 packages are unpacked with dpkg -x instead).
+name: ci
+on:
+  push:
+  pull_request:
+
+jobs:
+  unit:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: go vet ./...
+      - run: go test ./...
+      - run: go run golang.org/x/vuln/cmd/govulncheck@v1.7.0 ./...
+
+  chaos-short:
+    runs-on: ubuntu-24.04
+    needs: unit
+    timeout-minutes: 20
+    env:
+      PGFO_PG_BIN: /usr/lib/postgresql/16/bin
+      PGFO_PG_LIB: /usr/lib/x86_64-linux-gnu
+      PGFO_ETCD: ${{ github.workspace }}/etcd/etcd
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: PostgreSQL 16 binaries (the service is not started; agents run their own instances)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y postgresql-16 postgresql-client-16
+          sudo systemctl stop postgresql || true
+      - name: etcd
+        run: |
+          mkdir etcd
+          curl -fsSL https://github.com/etcd-io/etcd/releases/download/v3.6.16/etcd-v3.6.16-linux-amd64.tar.gz | tar -xz -C etcd --strip-components=1
+      - run: go build -o bin/pgfo ./cmd/pgfo
+      - name: chaos (kill -9 primary and planned switchover, sync mode, 3 runs each)
+        run: |
+          ./bin/pgfo chaos --scenario kill-primary,switchover --mode sync --runs 3 --run-dir $HOME/pgfo-run/ci --out results/ci.jsonl
+          ./bin/pgfo report results/ci.jsonl >> "$GITHUB_STEP_SUMMARY"
+          ./bin/pgfo report --check results/ci.jsonl
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: chaos-results
+          path: |
+            results/ci.jsonl
+            ~/pgfo-run/ci/**/*.log
+      - if: always()
+        run: ./scripts/cleanup.sh
