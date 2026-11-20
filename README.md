@@ -1,4 +1,4 @@
-# pg-failover
+# postgres-ha-auto-failover
 
 **A high-availability manager for PostgreSQL, in Go. It runs one primary and two streaming replicas, holds the leader lock in a real 3-member etcd cluster, fences an old primary before a new one is promoted, and fails over to the most caught-up replica. A chaos harness injects real faults into real processes and measures RTO, lost writes and split-brain.**
 

@@ -9,7 +9,7 @@ import (
 	"fmt"
 	"os"
 
-	"github.com/EsmeAbha/pg-failover/internal/chaos"
+	"github.com/EsmeAbha/postgres-ha-auto-failover/internal/chaos"
 )
 
 func main() {

@@ -16,7 +16,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/EsmeAbha/pg-failover/internal/dcs"
+	"github.com/EsmeAbha/postgres-ha-auto-failover/internal/dcs"
 )
 
 type Config struct {

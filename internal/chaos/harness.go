@@ -12,7 +12,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/EsmeAbha/pg-failover/internal/cluster"
+	"github.com/EsmeAbha/postgres-ha-auto-failover/internal/cluster"
 	"github.com/jackc/pgx/v5"
 )
 

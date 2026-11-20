@@ -25,13 +25,13 @@ import (
 	"text/tabwriter"
 	"time"
 
-	"github.com/EsmeAbha/pg-failover/internal/agent"
-	"github.com/EsmeAbha/pg-failover/internal/chaos"
-	"github.com/EsmeAbha/pg-failover/internal/clock"
-	"github.com/EsmeAbha/pg-failover/internal/cluster"
-	"github.com/EsmeAbha/pg-failover/internal/dcs"
-	"github.com/EsmeAbha/pg-failover/internal/pg"
-	"github.com/EsmeAbha/pg-failover/internal/router"
+	"github.com/EsmeAbha/postgres-ha-auto-failover/internal/agent"
+	"github.com/EsmeAbha/postgres-ha-auto-failover/internal/chaos"
+	"github.com/EsmeAbha/postgres-ha-auto-failover/internal/clock"
+	"github.com/EsmeAbha/postgres-ha-auto-failover/internal/cluster"
+	"github.com/EsmeAbha/postgres-ha-auto-failover/internal/dcs"
+	"github.com/EsmeAbha/postgres-ha-auto-failover/internal/pg"
+	"github.com/EsmeAbha/postgres-ha-auto-failover/internal/router"
 )
 
 func usage() {

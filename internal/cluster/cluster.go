@@ -19,10 +19,10 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/EsmeAbha/pg-failover/internal/agent"
-	"github.com/EsmeAbha/pg-failover/internal/dcs"
-	"github.com/EsmeAbha/pg-failover/internal/netfault"
-	"github.com/EsmeAbha/pg-failover/internal/pg"
+	"github.com/EsmeAbha/postgres-ha-auto-failover/internal/agent"
+	"github.com/EsmeAbha/postgres-ha-auto-failover/internal/dcs"
+	"github.com/EsmeAbha/postgres-ha-auto-failover/internal/netfault"
+	"github.com/EsmeAbha/postgres-ha-auto-failover/internal/pg"
 )
 
 type Options struct {

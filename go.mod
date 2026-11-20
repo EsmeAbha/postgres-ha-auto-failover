@@ -1,4 +1,4 @@
-module github.com/EsmeAbha/pg-failover
+module github.com/EsmeAbha/postgres-ha-auto-failover
 
 go 1.27.4
 

@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/EsmeAbha/pg-failover/internal/clock"
+	"github.com/EsmeAbha/postgres-ha-auto-failover/internal/clock"
 )
 
 var t0 = time.Date(2026, 11, 19, 12, 0, 0, 0, time.UTC)

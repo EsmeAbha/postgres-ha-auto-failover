@@ -11,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/EsmeAbha/pg-failover/internal/ha"
+	"github.com/EsmeAbha/postgres-ha-auto-failover/internal/ha"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
