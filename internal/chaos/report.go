@@ -12,7 +12,7 @@ import (
 
 // ScenarioOrder is the row order of the report (same as Scenarios()).
 var ScenarioOrder = []string{"kill-primary", "freeze-primary", "freeze-node", "freeze-agent", "partition-primary",
-	"etcd-slow-partition", "etcd-member-kill", "etcd-quorum-loss", "lag-failover", "switchover"}
+	"etcd-slow-partition", "etcd-member-kill", "etcd-quorum-loss", "lag-failover", "switchover", "slow-promote"}
 
 // Report reads result records (JSONL) and writes the markdown results
 // tables. Nothing in the tables is typed by hand.

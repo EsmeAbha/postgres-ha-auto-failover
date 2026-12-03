@@ -37,6 +37,10 @@ type Options struct {
 	EtcdBin string
 	Self    string // path to the pgfo binary
 	Log     *log.Logger
+	// PromoteDelay > 0 makes every promotion take that much longer: the
+	// agents get a pg_ctl wrapper that holds back "promote" (fault for the
+	// slow-promote scenario). The harness itself uses the real binaries.
+	PromoteDelay time.Duration
 }
 
 // Port layout, from Base:
@@ -73,6 +77,8 @@ type Cluster struct {
 	agents map[string]*exec.Cmd
 	router *exec.Cmd
 	log    *log.Logger
+
+	agentPGBin string // o.PGBin, or the slow-promote wrapper directory
 }
 
 func (c *Cluster) dir(parts ...string) string {
@@ -102,11 +108,19 @@ func Up(o Options, wait time.Duration) (*Cluster, error) {
 			DataDir: c.dir(n, "data"), SockDir: c.dir(n), LogFile: c.dir(n, "postgres.log"), Port: o.PG(i)}
 	}
 	ok := false
+	var err error
 	defer func() {
 		if !ok {
 			c.Down()
 		}
 	}()
+	agentBin := o.PGBin
+	if o.PromoteDelay > 0 {
+		if agentBin, err = slowPromoteBin(c.dir("pgbin-slow-promote"), o.PGBin, o.PromoteDelay); err != nil {
+			return nil, err
+		}
+	}
+	c.agentPGBin = agentBin
 	for k := 1; k <= N; k++ {
 		if err := c.StartEtcd(k); err != nil {
 			return nil, err
@@ -248,7 +262,7 @@ func (c *Cluster) writeAgentConfig(i int) error {
 	o := c.Opt
 	n := NodeName(i)
 	cfg := agent.Config{Name: n, Cluster: o.Name, Peers: map[string]string{},
-		PGBin: o.PGBin, PGLib: o.PGLib, DataDir: c.Insts[n].DataDir, SockDir: c.dir(n), PGLog: c.Insts[n].LogFile,
+		PGBin: c.agentPGBin, PGLib: o.PGLib, DataDir: c.Insts[n].DataDir, SockDir: c.dir(n), PGLog: c.Insts[n].LogFile,
 		Port: o.PG(i), API: fmt.Sprintf("127.0.0.1:%d", o.API(i)), Sync: o.Sync, Bugs: o.Bugs,
 		TTL: agent.Duration(o.TTL)}
 	for j := 1; j <= N; j++ {
@@ -499,4 +513,50 @@ func Sweep(runDir, name string) int {
 		time.Sleep(100 * time.Millisecond)
 	}
 	return killed
+}
+
+// slowPromoteBin builds a directory that mirrors binDir with symlinks,
+// except pg_ctl: a wrapper that delays "promote" by delay. With -W (no wait)
+// it returns at once and the promotion happens delay later; otherwise it
+// sleeps, then runs the real pg_ctl. Either way the server leaves recovery
+// about delay after it was asked to, as when it first has to replay a
+// backlog of received WAL or fsync on a slow disk.
+func slowPromoteBin(dir, binDir string, delay time.Duration) (string, error) {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", err
+	}
+	ents, err := os.ReadDir(binDir)
+	if err != nil {
+		return "", err
+	}
+	for _, e := range ents {
+		if e.Name() == "pg_ctl" {
+			continue
+		}
+		if err := os.Symlink(filepath.Join(binDir, e.Name()), filepath.Join(dir, e.Name())); err != nil && !os.IsExist(err) {
+			return "", err
+		}
+	}
+	script := fmt.Sprintf(`#!/bin/sh
+# chaos harness: every promotion takes %[2]s longer (scenario slow-promote)
+real='%[1]s'
+promote=0; nowait=0
+for a in "$@"; do
+  [ "$a" = promote ] && promote=1
+  [ "$a" = -W ] && nowait=1
+  [ "$a" = --no-wait ] && nowait=1
+done
+[ $promote = 1 ] || exec "$real" "$@"
+if [ $nowait = 1 ]; then
+  ( sleep %[3]s; exec "$real" "$@" ) </dev/null >/dev/null 2>&1 &
+  echo "server promoting (delayed %[2]s by the chaos harness)"
+  exit 0
+fi
+sleep %[3]s
+exec "$real" "$@"
+`, filepath.Join(binDir, "pg_ctl"), delay, strconv.FormatFloat(delay.Seconds(), 'f', 3, 64))
+	if err := os.WriteFile(filepath.Join(dir, "pg_ctl"), []byte(script), 0o755); err != nil {
+		return "", err
+	}
+	return dir, nil
 }

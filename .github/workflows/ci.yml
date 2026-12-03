@@ -1,6 +1,3 @@
-# Not yet run on GitHub: this repository has no remote. Every step below was
-# run locally in WSL Ubuntu 24.04, except the apt-get install (no root there;
-# locally the same PostgreSQL 16 packages are unpacked with dpkg -x instead).
 name: ci
 on:
   push:
@@ -21,7 +18,7 @@ jobs:
   chaos-short:
     runs-on: ubuntu-24.04
     needs: unit
-    timeout-minutes: 20
+    timeout-minutes: 30
     env:
       PGFO_PG_BIN: /usr/lib/postgresql/16/bin
       PGFO_PG_LIB: /usr/lib/x86_64-linux-gnu
@@ -46,6 +43,8 @@ jobs:
           ./bin/pgfo chaos --scenario kill-primary,switchover --mode sync --runs 3 --run-dir $HOME/pgfo-run/ci --out results/ci.jsonl
           ./bin/pgfo report results/ci.jsonl >> "$GITHUB_STEP_SUMMARY"
           ./bin/pgfo report --check results/ci.jsonl
+      - name: regression test - a promotion slower than the lease must not be fenced (real cluster, 3 runs)
+        run: go test -count=1 -timeout 15m -run TestSlowPromotionIsNotFenced -v ./internal/chaos
       - if: always()
         uses: actions/upload-artifact@v4
         with:

@@ -38,6 +38,9 @@ type Scenario struct {
 	Warmup time.Duration
 	Pad    int           // payload bytes per write
 	Pause  time.Duration // between writes per router writer
+	// PromoteDelay > 0: every promotion in this cluster takes that much
+	// longer (see cluster.Options.PromoteDelay).
+	PromoteDelay time.Duration
 	// Inject applies the fault, waits for whatever the fault needs, and
 	// undoes it. old is the primary when the fault starts.
 	Inject func(h *Harness, old string, iter int) (note string, err error)
@@ -120,6 +123,11 @@ func Scenarios() []Scenario {
 			}
 			return h.waitNewPrimary(old, 30*time.Second), nil
 		}},
+		{Name: "slow-promote", Desc: "every promotion takes 5 s, longer than lease TTL - margin (4 s); kill -9 the primary. Expect exactly one promotion",
+			PromoteDelay: 5 * time.Second,
+			Inject: func(h *Harness, old string, _ int) (string, error) {
+				return "", h.c.KillPostmaster(old)
+			}},
 	}
 }
 
@@ -173,6 +181,9 @@ func Run(opt Options) error {
 	}
 	if sc.Pause == 0 && sc.Pad == 0 {
 		sc.Pause = 5 * time.Millisecond
+	}
+	if sc.PromoteDelay > 0 {
+		opt.Cluster.PromoteDelay = sc.PromoteDelay
 	}
 	h := &Harness{opt: opt, sc: sc, log: opt.Log}
 	h.log.Printf("== %s (%s, bugs=%q): starting cluster", sc.Name, mode(opt.Cluster.Sync), opt.Cluster.Bugs)
