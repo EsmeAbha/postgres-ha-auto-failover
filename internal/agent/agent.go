@@ -78,6 +78,9 @@ type Agent struct {
 	repointedAt     time.Time
 	lastReceivingAt time.Time
 	lastDecision    string
+	promoteAt       time.Time // when we asked Postgres to promote; zero if no promotion is in flight
+	promoteKind     string
+	promoteFrom     string
 	events          []Event
 	counters        map[string]int
 }
@@ -173,6 +176,7 @@ func (a *Agent) fenceNow(why string) {
 	a.mu.Lock()
 	a.needsRewind = true
 	a.fencedAt = a.clk.Now()
+	a.promoteAt = time.Time{}
 	a.counters["fences"]++
 	a.mu.Unlock()
 	msg := fmt.Sprintf("FENCE: %s; SIGKILLed %d postgres processes", why, n)
@@ -474,6 +478,7 @@ func (a *Agent) release(snap *dcs.Snapshot) {
 	a.mu.Lock()
 	a.leaseID = 0
 	a.lease.Released()
+	a.promoteAt = time.Time{}
 	a.mu.Unlock()
 	a.event("released leadership after fencing; will rejoin as a standby")
 }
@@ -498,6 +503,7 @@ func (a *Agent) leaderStep(pr Probe, snap *dcs.Snapshot) {
 		a.promote(snap)
 		return
 	}
+	a.finishPromotion()
 	if err := a.setDynamic("", a.syncNames()); err != nil {
 		a.event("config: " + err.Error())
 	}
@@ -509,8 +515,22 @@ func (a *Agent) leaderStep(pr Probe, snap *dcs.Snapshot) {
 	}
 }
 
+// promoteTimeout bounds how long a promotion may take before the leader
+// gives up, fences and lets someone else try.
+const promoteTimeout = 30 * time.Second
+
 // promote turns our standby into the primary. The leader key is already
 // ours and every other standby has stopped streaming from the old primary.
+//
+// It only asks Postgres to promote (pg_ctl promote -W) and returns. The
+// main loop keeps renewing the lease while Postgres replays what it has
+// received and switches timeline; leaderStep calls promote again on every
+// tick until the probe shows the promotion done, then finishPromotion.
+//
+// It used to wait (pg_ctl promote -w) right here, on the main loop, which is
+// also the only thing that sends keepalives. A promotion slower than about
+// TTL - margin then made the fencer goroutine kill the brand-new primary,
+// and the cluster had to elect again: two promotions for one fault.
 func (a *Agent) promote(snap *dcs.Snapshot) {
 	me := a.cfg.Name
 	// synchronous_standby_names goes in before promotion, so the very first
@@ -519,14 +539,32 @@ func (a *Agent) promote(snap *dcs.Snapshot) {
 		a.event("promote: config: " + err.Error())
 		return
 	}
+	now := a.clk.Now()
 	a.mu.Lock()
 	if a.lease.Role() != ha.Leader {
 		a.mu.Unlock()
 		return
 	}
+	started := a.promoteAt
 	from := a.lastLeader
 	a.mu.Unlock()
-	ctx, cancel := pgCtx(35 * time.Second)
+	if !started.IsZero() {
+		if now.Sub(started) < promoteTimeout {
+			return // still promoting; the lease keeps being renewed meanwhile
+		}
+		a.mu.Lock()
+		act := a.lease.StepDown()
+		a.promoteAt = time.Time{}
+		a.mu.Unlock()
+		a.applyFence(act, fmt.Sprintf("promotion did not finish within %v", promoteTimeout))
+		return
+	}
+	kind := "failover"
+	if snap.Handover != nil && snap.Handover.To == me {
+		kind = "switchover"
+		from = snap.Handover.From
+	}
+	ctx, cancel := pgCtx(10 * time.Second)
 	err := a.pg.Promote(ctx)
 	cancel()
 	if err != nil {
@@ -537,15 +575,24 @@ func (a *Agent) promote(snap *dcs.Snapshot) {
 		a.applyFence(act, "promotion failed")
 		return
 	}
-	kind := "failover"
-	if snap.Handover != nil && snap.Handover.To == me {
-		kind = "switchover"
-		from = snap.Handover.From
-		_ = a.dcs.DeleteHandover()
+	a.mu.Lock()
+	a.promoteAt, a.promoteKind, a.promoteFrom = now, kind, from
+	a.mu.Unlock()
+	a.event(fmt.Sprintf("promotion requested (%s from %q)", kind, from))
+}
+
+// finishPromotion runs once the leader's Postgres has left recovery.
+func (a *Agent) finishPromotion() {
+	a.mu.Lock()
+	started, kind, from := a.promoteAt, a.promoteKind, a.promoteFrom
+	a.promoteAt = time.Time{}
+	a.mu.Unlock()
+	if started.IsZero() {
+		return
 	}
 	a.count("promotions")
-	a.event(fmt.Sprintf("PROMOTED to primary (%s from %q)", kind, from))
-	if err := a.dcs.RecordFailover(from, me, kind); err != nil {
+	a.event(fmt.Sprintf("PROMOTED to primary (%s from %q) in %v", kind, from, a.clk.Now().Sub(started).Round(time.Millisecond)))
+	if err := a.dcs.RecordFailover(from, a.cfg.Name, kind); err != nil {
 		a.event("history: " + err.Error())
 	}
 }

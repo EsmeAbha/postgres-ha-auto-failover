@@ -163,8 +163,14 @@ func (i *Instance) Reload(ctx context.Context) error {
 	return err
 }
 
+// Promote asks the server to end recovery and returns at once (pg_ctl -W).
+// It does not wait for the promotion to finish: the agent's main loop is
+// also what renews the leader lease, so it must not block for as long as a
+// promotion can take (replaying the received WAL, writing the end-of-recovery
+// record and the new timeline's history file). The agent watches
+// pg_is_in_recovery() to see when the promotion is done.
 func (i *Instance) Promote(ctx context.Context) error {
-	_, err := i.run(ctx, "pg_ctl", "-D", i.DataDir, "-w", "-t", "30", "promote")
+	_, err := i.run(ctx, "pg_ctl", "-D", i.DataDir, "-W", "promote")
 	return err
 }
 
