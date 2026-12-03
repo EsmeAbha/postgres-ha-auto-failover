@@ -5,6 +5,7 @@
 It is a small Patroni or Stolon, built to answer one question with measurements instead of claims: **when the primary dies, freezes or is cut off, do acknowledged writes survive, and can two primaries ever accept writes at once?** The honest answer depends on the replication mode, and the [results](#results) show both:
 
 - **Synchronous mode** (`synchronous_standby_names = 'ANY 1 (others)'`): **0 acknowledged writes lost and 0 split-brain writes in 160 runs** across 8 fault types (kill -9, SIGSTOP of the primary, of its agent, or of both, network partition, slow-then-cut etcd link, etcd member loss, etcd quorum loss).
+- **After the double-promotion fix** (December 2026, GitHub-hosted Ubuntu runners): **400 runs, 400 promotions, 0 double promotions**, and 0 acknowledged writes lost and 0 split-brain writes in all 200 sync runs. See [Double promotions: found and fixed](#double-promotions-found-and-fixed).
 - **Asynchronous mode**: the same faults **do** lose acknowledged writes. A frozen agent also lets the old primary keep accepting writes after the new one is up. The harness counts both.
 
 Everything here runs against real software: PostgreSQL 16.15, etcd 3.6.16, `pg_rewind`, `pg_basebackup`, `kill -9`, `SIGSTOP`, and a fault-injecting TCP proxy for network partitions. There are no mocks outside the unit tests.
@@ -35,6 +36,7 @@ Everything here runs against real software: PostgreSQL 16.15, etcd 3.6.16, `pg_r
 - [The fencing argument](#the-fencing-argument)
 - [Async vs sync: what the measurements say](#async-vs-sync-what-the-measurements-say)
 - [Results](#results), produced by the harness
+- [Double promotions: found and fixed](#double-promotions-found-and-fixed)
 - [Deliberate bugs](#deliberate-bugs)
 - [Client routing: why a proxy](#client-routing-why-a-proxy)
 - [Operations](#operations): status API, metrics, CLI, runbook, SLOs
@@ -73,7 +75,7 @@ Each agent runs a 500 ms loop: probe the local Postgres, renew its etcd lease, p
 
 1. **The leader** renews its lease. If its Postgres misses 2 probes in a row, it **fences** (SIGKILLs every Postgres process of the instance, found through `/proc`) and then releases the leader key.
 2. **When there is no leader key**, every standby first **stops streaming from the old primary**: it rewrites `primary_conninfo = ''` and reloads, and the WAL receiver exits. Only then does it take part in the election.
-3. **The election** (`ha.Elect`, a pure function) promotes only when **every** live standby has stopped streaming, **at least N-1 = 2** nodes report, and no live agent still reports a running primary. The candidate is the reporter with the **highest LSN**; ties go to the lowest name. The winner takes the leader key with an etcd transaction (`create_revision == 0`). It sets `synchronous_standby_names` **before** `pg_ctl promote`, so even its first commit waits for a standby.
+3. **The election** (`ha.Elect`, a pure function) promotes only when **every** live standby has stopped streaming, **at least N-1 = 2** nodes report, and no live agent still reports a running primary. The candidate is the reporter with the **highest LSN**; ties go to the lowest name. The winner takes the leader key with an etcd transaction (`create_revision == 0`). It sets `synchronous_standby_names` **before** `pg_ctl promote`, so even its first commit waits for a standby. It promotes with `pg_ctl promote -W` (no wait) and keeps renewing its lease every tick until the probe shows the server out of recovery; only then is the promotion recorded. A promotion not finished after 30 s is fenced.
 4. **The other standby** points `primary_conninfo` at the new leader and reloads; Postgres follows the timeline switch. A standby that has not streamed for 10 s is assumed to have diverged and is rewound.
 5. **The old primary**, once reachable again, releases its key, revokes its old lease, runs `pg_rewind` against the new primary, and starts as its standby. If `pg_rewind` fails twice, it re-clones with `pg_basebackup`.
 
@@ -153,8 +155,45 @@ Hardware: one laptop (Intel i7-10750H, 6 cores; WSL2 Ubuntu 24.04 with 11 GB; Wi
 
 - **Sync mode: 0 acknowledged writes lost, 0 split-brain writes, 0 diverged replicas in all 160 runs** across 8 fault types. `pgfo report --check` enforces this and passes on `results/runs.jsonl`.
 - **etcd faults:** losing 1 of 3 members never caused a failover (Promotions 0); the longest write gap was 0.4 s. Losing quorum fenced the primary: writes stopped for about the outage (12 s), then the cluster re-elected (1 promotion per run, nothing lost). One async quorum-loss run (#15) did not converge, and the matrix stopped there. The next command failed with `read-only file system` on the WSL disk, and the WSL distro then crashed. The likeliest cause is the host environment, not pg-failover, but that is not proven.
-- **RTO has two modes.** p50 is 2 to 5 s for crash-type faults and about TTL + 2 s (7 s) when nobody can release the leader key (partition, frozen node). The p99 column (the worst of 20) is 12 to 17 s in most rows. That comes from one pattern: **18 iterations had two promotions instead of one** (the Promotions column exceeds Runs), and every one of them was iteration 16 or later of its cluster, i.e. after the 15th failover on the same cluster. This is an open, undiagnosed issue (see [Limits](#limits)). It never lost an acknowledged write in sync mode. Over iterations 1 to 15 only (computed from the same records), the worst RTO was 4.3 s for `kill-primary`, 5.7 s for `freeze-primary`, 7.5 s for `partition-primary` and 10.4 s for `freeze-node`.
+- **RTO has two modes.** p50 is 2 to 5 s for crash-type faults and about TTL + 2 s (7 s) when nobody can release the leader key (partition, frozen node). The p99 column (the worst of 20) is 12 to 17 s in most rows. That comes from one pattern: **18 iterations had two promotions instead of one** (the Promotions column exceeds Runs), and every one of them was iteration 16 or later of its cluster, i.e. after the 15th failover on the same cluster. This table predates the fix in [Double promotions: found and fixed](#double-promotions-found-and-fixed). None of the 18 lost an acknowledged write in sync mode, and none had split-brain writes in sync mode. They were two promotions one after the other, not two primaries at once. Over iterations 1 to 15 only (computed from the same records), the worst RTO was 4.3 s for `kill-primary`, 5.7 s for `freeze-primary`, 7.5 s for `partition-primary` and 10.4 s for `freeze-node`.
 - **No false acks:** 0 commits came back with "canceling wait for synchronous replication" in 365 runs (`sync_cancelled`). The harness uses a deadline-only timeout on its connections, so it never sends a cancel that would turn an unreplicated commit into a "success".
+
+## Double promotions: found and fixed
+
+**Symptom** (the WSL matrix above): 18 of the 320 fault iterations promoted twice. Each of those added about 10 s of outage, and all of them came after the 15th failover on the same cluster. In sync mode none lost a write or had split-brain writes. The second promotion came after the first new primary was gone, not alongside it.
+
+**Root cause.** The agent promoted with `pg_ctl promote -w -t 30` **on its main loop**, and the main loop is the only place keepalives are sent. While `pg_ctl` waited for the promotion to finish, the lease was not renewed. The fencer goroutine kills Postgres at TTL - margin (4 s) after the last keepalive was sent. So any promotion slower than about 4 s, minus whatever the step had already spent, killed the brand-new primary. The node then waited out `rejoin_wait` (10 s), came back as a standby with the highest LSN and was elected again. That gives two promotions and about 10 s more outage, the shape of every one of the 18. The fence was doing its job: the bug was that the agent stopped renewing a lease it still had a right to.
+
+**Fix** (`internal/agent/agent.go`, `internal/pg/pg.go`): promote with `pg_ctl promote -W`, return to the loop (which keeps renewing the lease), and record the promotion once the probe sees the server out of recovery. A promotion still unfinished after 30 s is fenced, as before.
+
+**Regression test and scenario.** The new `slow-promote` scenario gives every agent a `pg_ctl` wrapper that makes each promotion take 5 s, more than TTL - margin. Then it kills -9 the primary. `TestSlowPromotionIsNotFenced` (`internal/chaos`) runs it on a real cluster and requires exactly one promotion per kill, a converged cluster and no lost writes. CI runs it in the `chaos-short` job; it skips when no PostgreSQL/etcd binaries are configured.
+- **Before the fix**, the CI test failed: the first iteration never converged within 120 s. The chaos run (`--runs 10`) shows why. In sync and async alike, each new leader was fenced exactly 4.07 s after taking the key, while its 5 s promotion was still running, and node1 and node2 then took turns doing the same thing for two minutes. The double promotions in the WSL matrix are the milder version, a promotion that finishes just before the fence.
+- **After the fix**, the test passes, and `slow-promote` converged in 25 of 25 runs per mode with exactly 25 promotions. The agent logged "PROMOTED ... in 5.5 s". RTO p50 was 8.1 s sync and 7.5 s async, the 5 s promotion included. Sync lost 0 writes.
+
+**Re-run after the fix** (GitHub-hosted `ubuntu-24.04` runners, 2 vCPU, PostgreSQL 16 from apt, etcd 3.6.16; one runner per scenario and mode, 25 iterations each on one cluster; workflow `chaos.yml`). Generated by `pgfo report` from [`results/github-2026-12-03/after-fix.jsonl`](results/github-2026-12-03/after-fix.jsonl):
+
+| Scenario | Mode | Runs | Converged | RTO p50 | RTO p99 | RTO max | Acked writes (router + probe) | Acked writes lost | Runs losing acked writes | Split-brain writes | Diverged replicas | Promotions |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| kill-primary | sync | 25 | 25 | 2.9 s | 3.2 s | 3.2 s | 92093 + 7095 | 0 | 0 | 0 | 0 | 25 |
+| kill-primary | async | 25 | 25 | 2.4 s | 2.7 s | 2.7 s | 104217 + 8148 | 6 | 3 | 0 | 0 | 25 |
+| freeze-primary | sync | 25 | 25 | 4.7 s | 5.5 s | 5.5 s | 115661 + 9432 | 0 | 0 | 0 | 0 | 25 |
+| freeze-primary | async | 25 | 25 | 4.1 s | 4.4 s | 4.4 s | 140840 + 11463 | 0 | 0 | 0 | 0 | 25 |
+| freeze-node | sync | 25 | 25 | 6.8 s | 7.1 s | 7.1 s | 121690 + 9627 | 0 | 0 | 0 | 0 | 25 |
+| freeze-node | async | 25 | 25 | 6.6 s | 7.0 s | 7.0 s | 109497 + 9095 | 0 | 0 | 0 | 0 | 25 |
+| freeze-agent | sync | 25 | 25 | 1.7 s | 2.4 s | 2.4 s | 208997 + 16262 | 0 | 0 | 0 | 0 | 25 |
+| freeze-agent | async | 25 | 25 | 1.5 s | 1.9 s | 1.9 s | 246870 + 22464 | 3849 | 25 | 3021 | 0 | 25 |
+| partition-primary | sync | 25 | 25 | 7.4 s | 7.8 s | 7.8 s | 254522 + 18224 | 0 | 0 | 0 | 0 | 25 |
+| partition-primary | async | 25 | 25 | 6.6 s | 6.9 s | 6.9 s | 270817 + 24377 | 4580 | 25 | 0 | 0 | 25 |
+| etcd-slow-partition | sync | 25 | 25 | 3.3 s | 3.8 s | 3.8 s | 321219 + 23024 | 0 | 0 | 0 | 0 | 25 |
+| etcd-slow-partition | async | 25 | 25 | 2.9 s | 3.4 s | 3.4 s | 333067 + 24288 | 1 | 1 | 0 | 0 | 25 |
+| switchover | sync | 25 | 25 | 1.6 s | 2.1 s | 2.1 s | 130680 + 9365 | 0 | 0 | 0 | 0 | 25 |
+| switchover | async | 25 | 25 | 1.8 s | 2.0 s | 2.0 s | 118761 + 9403 | 0 | 0 | 0 | 0 | 25 |
+| slow-promote | sync | 25 | 25 | 8.1 s | 8.6 s | 8.6 s | 89128 + 6711 | 0 | 0 | 0 | 0 | 25 |
+| slow-promote | async | 25 | 25 | 7.5 s | 7.9 s | 7.9 s | 104496 + 8125 | 3 | 1 | 0 | 0 | 25 |
+
+That is **400 runs, 400 promotions, 0 double promotions**. In sync mode: 0 acknowledged writes lost, 0 split-brain writes, 0 diverged replicas in 200 runs (`pgfo report --check` passes). Async mode still loses writes and, in `freeze-agent`, takes split-brain writes, for the reasons given above.
+
+**What this does and does not prove.** On these runners the unfixed build did **not** double-promote either. In the same 7 fault scenarios plus `switchover`, 350 runs at 25 iterations per cluster ([`before-fix.jsonl`](results/github-2026-12-03/before-fix.jsonl), [`BEFORE-FIX.md`](results/github-2026-12-03/BEFORE-FIX.md)) gave 0 double promotions. Promotions there took 0.1 to 0.44 s, far below the 4 s at which the bug bites. So the ordinary scenarios cannot show the count dropping, and the evidence for the fix is `slow-promote`: before the fix it never converged, after it 50 of 50 runs did, with one promotion each. The WSL agent logs were lost with that disk, so I can't show that the WSL double promotions had slow promotions. What I can say is that this code path produces exactly their shape. The likely trigger there is the WSL disk degrading late in the matrix, shortly before it went read-only (see below). `etcd-member-kill`, `etcd-quorum-loss` and `lag-failover` were not re-run.
 
 ## Deliberate bugs
 
@@ -221,9 +260,10 @@ What this is not, and what was not tested:
 - **Not production-hardened:** trust authentication on 127.0.0.1, no TLS anywhere (Postgres, etcd, router), no replication slots (`wal_keep_size = 256MB` instead, so a standby further behind than that needs `pg_basebackup`, a fallback that exists but no scenario forces). The router is a single process.
 - **Not tested:** disk full or slow disks, corrupted WAL, more than 3 nodes, cascading replication, logical replication slots across failover, major-version upgrades, a node being down across several failovers in a row.
 - **One agent loop does the etcd calls in sequence** (keepalive, read, publish, all with 1 s timeouts; the keepalive's timeout is TTL - margin). If etcd answers slowly, a leader fences itself even though etcd might still consider it the leader. That is the safe direction, at the cost of availability.
-- **Open issue: double promotions late in a cluster's life.** In the 20-run matrix, 18 iterations promoted twice instead of once, and **every one was iteration 16 to 20**, i.e. after at least 15 failovers on the same cluster (18 of the 80 such iterations; none of the 240 earlier ones). These iterations are the whole RTO tail (12 to 17 s). None lost an acknowledged write in sync mode. The agent logs that would explain it were inside the WSL disk that crashed, so the cause is unknown. Something accumulates across failovers (timelines, WAL, history files, etcd revisions), and the next step is to re-run `--runs 25` and read the agents' `/status` events for iterations 16+.
+- **Double promotions: fixed, but only shown under an injected slow promotion.** The 18 double promotions in the WSL matrix match a real bug: a blocking `pg_ctl promote -w` stopped lease renewal, so a promotion slower than about 4 s was fenced. It is fixed (see [above](#double-promotions-found-and-fixed)). On GitHub runners neither build double-promoted in the ordinary scenarios, so the before/after evidence is the `slow-promote` scenario. The WSL logs were lost, so their trigger (most likely a slow, failing disk) is inferred, not observed. The WSL table above was not re-run.
+- **Other slow steps on a leader still share the loop with the keepalive.** A `pg_ctl reload` or a stalled probe on the leader can still delay renewal; each is bounded (5 s and 1 s), and a delay fences, which is the safe direction.
 - **The 20-run matrix is incomplete.** `lag-failover` and `switchover` were never reached, and `etcd-quorum-loss` async has 15 runs, one of which did not converge. While the matrix was running, the WSL disk went read-only (`unlinkat ... read-only file system`) and the Ubuntu-24.04 distro would not restart (`Wsl/Service/CreateInstance/E_FAIL`). The two missing scenarios have only the 2-run results quoted above, plus the 10-run `promote-ignores-lsn` bug runs, which use `lag-failover`.
-- **CI has not run.** `.github/workflows/ci.yml` runs vet, the unit tests, govulncheck and a short chaos run (kill-primary and switchover, sync, 3 runs each, then `pgfo report --check`). The repository has no remote yet, so it has never run on GitHub. Every step was run locally except the `apt-get install` of PostgreSQL (no root locally; the same packages are unpacked with `dpkg -x`).
+- **CI** (`.github/workflows/ci.yml`) runs vet, the unit tests, govulncheck, a short chaos run (kill-primary and switchover, sync, 3 runs each, then `pgfo report --check`) and the `slow-promote` regression test on GitHub's Ubuntu runners. The full matrix is a manual workflow (`chaos.yml`).
 
 ## Layout
 

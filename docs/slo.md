@@ -28,7 +28,7 @@ The targets are what a team running this could promise. The measured values come
 | Detect | 1 s (crash) to 4 s (lost etcd) | 2 failed probes at 500 ms; or TTL - margin = 4 s before a leader cut off from etcd fences itself |
 | Lease expiry at etcd | up to 5 s after the last renewal | only when the old leader cannot release the key itself (partition, frozen agent) |
 | Standbys stop streaming, report, elect | about 1 s | 2 loop ticks |
-| Promote | about 0.1 to 0.5 s | `pg_ctl promote -w` |
+| Promote | about 0.1 to 0.5 s | `pg_ctl promote -W`; the agent keeps renewing its lease until the server leaves recovery (a slower promotion used to be fenced at 4 s, see README) |
 | Repoint the other standby, so sync commits can complete | about 0.5 to 1 s | 1 tick + reload |
 | Router notices | 100 ms | etcd poll interval |
 
