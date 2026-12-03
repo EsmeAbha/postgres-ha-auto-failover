@@ -1,0 +1,68 @@
+# Manual chaos runs on a GitHub-hosted Ubuntu runner: real PostgreSQL 16,
+# real etcd, real kill -9 / SIGSTOP / partitions. One job per scenario and
+# mode; each uploads its JSONL records and every agent / Postgres / etcd log.
+name: chaos
+on:
+  workflow_dispatch:
+    inputs:
+      scenarios:
+        description: 'JSON list of scenarios, e.g. ["kill-primary","freeze-agent"]'
+        required: true
+        default: '["kill-primary"]'
+      modes:
+        description: 'JSON list of modes: ["sync","async"]'
+        required: true
+        default: '["sync","async"]'
+      runs:
+        description: iterations per scenario and mode
+        required: true
+        default: '25'
+
+jobs:
+  chaos:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: ${{ fromJSON(inputs.scenarios) }}
+        mode: ${{ fromJSON(inputs.modes) }}
+    env:
+      PGFO_PG_BIN: /usr/lib/postgresql/16/bin
+      PGFO_PG_LIB: /usr/lib/x86_64-linux-gnu
+      PGFO_ETCD: ${{ github.workspace }}/etcd/etcd
+      GOFLAGS: -p=1
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: PostgreSQL 16 binaries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y postgresql-16 postgresql-client-16
+          sudo systemctl stop postgresql || true
+      - name: etcd
+        run: |
+          mkdir etcd
+          curl -fsSL https://github.com/etcd-io/etcd/releases/download/v3.6.16/etcd-v3.6.16-linux-amd64.tar.gz | tar -xz -C etcd --strip-components=1
+      - run: go build -o bin/pgfo ./cmd/pgfo
+      - name: chaos ${{ matrix.scenario }} ${{ matrix.mode }} x ${{ inputs.runs }}
+        run: |
+          ./bin/pgfo chaos --scenario ${{ matrix.scenario }} --mode ${{ matrix.mode }} --runs ${{ inputs.runs }} \
+            --run-dir $HOME/pgfo-run/chaos --out results/gh-${{ matrix.scenario }}-${{ matrix.mode }}.jsonl
+          ./bin/pgfo report results/gh-${{ matrix.scenario }}-${{ matrix.mode }}.jsonl >> "$GITHUB_STEP_SUMMARY"
+      - if: always()
+        name: collect logs
+        run: |
+          mkdir -p logs
+          cd $HOME/pgfo-run/chaos && find . -name '*.log' -exec cp --parents {} $GITHUB_WORKSPACE/logs/ \; || true
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: chaos-${{ matrix.scenario }}-${{ matrix.mode }}
+          path: |
+            results/gh-*.jsonl
+            logs/**
+      - if: always()
+        run: ./scripts/cleanup.sh
